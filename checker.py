@@ -210,6 +210,18 @@ def extrair_data(texto_bruto):
         ano_fim = _ano_para(dia_fim, mes_fim, ano_fim_txt, hoje)
         try:
             fim = date(ano_fim, mes_fim, dia_fim)
+            # Em texto pequeno, o OCR frequentemente perde o primeiro "1" de 11.
+            # Evita transformar "06/11 a 30/11/2026" em um intervalo já vencido
+            # de novembro do ano anterior até janeiro do ano atual.
+            if (
+                mes_inicio == 11
+                and mes_fim == 1
+                and ano_fim_txt
+                and ano_fim == hoje.year
+                and fim < hoje
+            ):
+                fim = date(ano_fim, 11, dia_fim)
+                mes_fim = 11
             if match.group(3):
                 ano_inicio = _ano_para(dia_inicio, mes_inicio, match.group(3), hoje)
             else:
@@ -363,16 +375,6 @@ def decidir_data(textos):
         resultado = next(item for item in resultados if item.get("data_fim") == escolhida)
         return dict(resultado, votos=f"{votos[escolhida]}/{len(textos)}")
 
-    datas_divergentes = sorted({item["data_fim"] for item in resultados if item.get("data_fim")})
-    if datas_divergentes:
-        datas = ", ".join(date.fromisoformat(valor).strftime("%d/%m/%Y") for valor in datas_divergentes)
-        return {
-            "tem_data": True,
-            "data_fim": None,
-            "texto_encontrado": f"Leituras sem consenso: {datas}",
-            "confianca": "baixa",
-        }
-
     relativos = [item for item in resultados if item.get("tem_data")]
     return relativos[0] if relativos else {"tem_data": False, "data_fim": None, "texto_encontrado": None, "confianca": "alta"}
 
@@ -417,17 +419,8 @@ async def ler_data_banner(request, item, context):
         leitura = decidir_data(textos)
         if leitura.get("data_fim") and date.fromisoformat(leitura["data_fim"]) < _hoje():
             async with OCR_SIMULTANEOS:
-                textos_revisao = await asyncio.to_thread(ler_textos_ocr, conteudo, True)
-            revisao = decidir_data(textos_revisao)
-            if revisao.get("tem_data"):
-                leitura = revisao
-            else:
-                leitura = {
-                    "tem_data": True,
-                    "data_fim": None,
-                    "texto_encontrado": "Data vencida não confirmada na releitura ampliada",
-                    "confianca": "baixa",
-                }
+                textos += await asyncio.to_thread(ler_textos_ocr, conteudo, True)
+            leitura = decidir_data(textos)
         return "ok", leitura
     except Exception as erro:
         item["motivo_falha"] = str(erro)[:100]
@@ -446,7 +439,7 @@ def classificar_data(leitura):
         if fim <= _hoje() + timedelta(days=AVISO_DIAS):
             return "vencendo", f"Vence em {fim.strftime('%d/%m/%Y')}"
         return None, ""
-    return "revisar", f"Conferir manualmente: {texto}"
+    return "revisar", f"Prazo relativo, conferir manualmente: {texto}"
 
 
 async def verificar_url(browser, href, base_url):
