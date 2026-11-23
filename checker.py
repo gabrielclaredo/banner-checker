@@ -362,6 +362,17 @@ def decidir_data(textos):
         escolhida = max(valor for valor, quantidade in votos.items() if quantidade == maior)
         resultado = next(item for item in resultados if item.get("data_fim") == escolhida)
         return dict(resultado, votos=f"{votos[escolhida]}/{len(textos)}")
+
+    datas_divergentes = sorted({item["data_fim"] for item in resultados if item.get("data_fim")})
+    if datas_divergentes:
+        datas = ", ".join(date.fromisoformat(valor).strftime("%d/%m/%Y") for valor in datas_divergentes)
+        return {
+            "tem_data": True,
+            "data_fim": None,
+            "texto_encontrado": f"Leituras sem consenso: {datas}",
+            "confianca": "baixa",
+        }
+
     relativos = [item for item in resultados if item.get("tem_data")]
     return relativos[0] if relativos else {"tem_data": False, "data_fim": None, "texto_encontrado": None, "confianca": "alta"}
 
@@ -406,8 +417,17 @@ async def ler_data_banner(request, item, context):
         leitura = decidir_data(textos)
         if leitura.get("data_fim") and date.fromisoformat(leitura["data_fim"]) < _hoje():
             async with OCR_SIMULTANEOS:
-                textos += await asyncio.to_thread(ler_textos_ocr, conteudo, True)
-            leitura = decidir_data(textos)
+                textos_revisao = await asyncio.to_thread(ler_textos_ocr, conteudo, True)
+            revisao = decidir_data(textos_revisao)
+            if revisao.get("tem_data"):
+                leitura = revisao
+            else:
+                leitura = {
+                    "tem_data": True,
+                    "data_fim": None,
+                    "texto_encontrado": "Data vencida não confirmada na releitura ampliada",
+                    "confianca": "baixa",
+                }
         return "ok", leitura
     except Exception as erro:
         item["motivo_falha"] = str(erro)[:100]
@@ -426,7 +446,7 @@ def classificar_data(leitura):
         if fim <= _hoje() + timedelta(days=AVISO_DIAS):
             return "vencendo", f"Vence em {fim.strftime('%d/%m/%Y')}"
         return None, ""
-    return "revisar", f"Prazo relativo, conferir manualmente: {texto}"
+    return "revisar", f"Conferir manualmente: {texto}"
 
 
 async def verificar_url(browser, href, base_url):
