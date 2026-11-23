@@ -157,6 +157,11 @@ MESES = {
 }
 MESES_RE = "|".join(sorted(MESES, key=len, reverse=True))
 RE_NUMERICA = re.compile(r"(?<![\d,.])(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?(?![\d,.]|\s*x)")
+RE_INTERVALO_NUMERICO = re.compile(
+    r"(?<![\d,.])(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?"
+    r"\s*(?:a|ate|-|–)\s*"
+    r"(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?(?![\d,.]|\s*x)"
+)
 RE_EXTENSO = re.compile(r"(?<!\d)(\d{1,2})\s*(?:de\s+|/\s*)?(" + MESES_RE + r")\b(?:\s*(?:de\s+)?(\d{4}))?")
 RE_INTERVALO = re.compile(r"\b(?:de\s+)?(\d{1,2})\s*(?:a|ate|-|–)\s*(\d{1,2})\s*(?:de\s+)?(" + MESES_RE + r")\b")
 PALAVRAS_RELATIVAS = [
@@ -196,6 +201,35 @@ def extrair_data(texto_bruto):
     hoje = _hoje()
     texto = _normalizar(texto_bruto)
     datas = []
+
+    intervalos = []
+    for match in RE_INTERVALO_NUMERICO.finditer(texto):
+        dia_inicio, mes_inicio = int(match.group(1)), int(match.group(2))
+        dia_fim, mes_fim = int(match.group(4)), int(match.group(5))
+        ano_fim_txt = match.group(6) or match.group(3)
+        ano_fim = _ano_para(dia_fim, mes_fim, ano_fim_txt, hoje)
+        try:
+            fim = date(ano_fim, mes_fim, dia_fim)
+            if match.group(3):
+                ano_inicio = _ano_para(dia_inicio, mes_inicio, match.group(3), hoje)
+            else:
+                ano_inicio = ano_fim - (mes_inicio > mes_fim)
+            inicio = date(ano_inicio, mes_inicio, dia_inicio)
+            if inicio <= fim and (fim - inicio).days <= 366:
+                intervalos.append((fim, match.group(0)))
+        except (TypeError, ValueError):
+            pass
+
+    if intervalos:
+        fim, trecho = max(intervalos, key=lambda item: item[0])
+        if hoje - timedelta(days=365) <= fim <= hoje + timedelta(days=730):
+            return {
+                "tem_data": True,
+                "data_fim": fim.isoformat(),
+                "texto_encontrado": trecho.strip(),
+                "confianca": "alta",
+                "intervalo_completo": True,
+            }
 
     for match in RE_INTERVALO.finditer(texto):
         dia, mes = int(match.group(2)), MESES[match.group(3)]
@@ -313,6 +347,14 @@ def ler_textos_ocr(conteudo, lupa=False):
 
 def decidir_data(textos):
     resultados = [extrair_data(texto) for texto in textos]
+    intervalos = [resultado for resultado in resultados if resultado.get("intervalo_completo")]
+    if intervalos:
+        votos_intervalos = Counter(resultado["data_fim"] for resultado in intervalos)
+        maior = max(votos_intervalos.values())
+        escolhida = max(valor for valor, quantidade in votos_intervalos.items() if quantidade == maior)
+        resultado = next(item for item in intervalos if item["data_fim"] == escolhida)
+        return dict(resultado, votos=f"{votos_intervalos[escolhida]}/{len(textos)} (intervalo completo)")
+
     votos = Counter(resultado["data_fim"] for resultado in resultados if resultado.get("data_fim"))
     votos = Counter({valor: quantidade for valor, quantidade in votos.items() if quantidade >= 2})
     if votos:
