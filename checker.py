@@ -35,7 +35,7 @@ EMAIL_DESTINO = ["gabriellaredo@bemol.com.br", "marketingbol@bemol.com.br"]
 EMAIL_REMETENTE = "gabriellaredo@bemol.com.br"
 SENDGRID_API_KEY = os.environ.get("SENDGRID_API_KEY", "")
 
-AVISO_DIAS = 2
+AVISO_DIAS = 1   # avisa na véspera e no próprio dia do vencimento
 REPORT_COMPLETO = False
 LIMITE_DIAS_CARROSSEL_2 = 15
 HISTORICO_ARQUIVO = "historico_banners.json"
@@ -180,6 +180,16 @@ def _normalizar(texto):
     texto = re.sub(r"(?<=\d)[\[\]{}|](?=\d|/)", "1", texto)
     texto = re.sub(r"(?<=[\d/])o(?=[\d/])", "0", texto)
     texto = re.sub(r"(?<=[\d/])[li|](?=[\d/]|\b)", "1", texto)
+    # Espaço perdido no meio do mês: "30/1 1" -> "30/11"
+    texto = re.sub(r"(\b\d{1,2})\s*/\s*(\d)\s(\d)(?!\d)",
+                   lambda m: f"{m.group(1)}/{m.group(2)}{m.group(3)}" if int(m.group(2) + m.group(3)) <= 12 else m.group(0),
+                   texto)
+    # Barra perdida em intervalo: "06 a3011" -> "06 a 30/11" (fonte com "/" fina demais)
+    def _barra(m):
+        if 1 <= int(m.group(1)) <= 31 and 1 <= int(m.group(2)) <= 31 and 1 <= int(m.group(3)) <= 12:
+            return f"{m.group(1)} a {m.group(2)}/{m.group(3)}"
+        return m.group(0)
+    texto = re.sub(r"(?<![\d/,.])(\d{1,2})\s*a\s*([0-3]\d)([01]\d)(?![\d/,.%])", _barra, texto)
     texto = re.sub(r"[^\w/\-–:,.\s]", " ", texto)
     return re.sub(r"\s+", " ", texto)
 
@@ -267,6 +277,8 @@ def extrair_data(texto_bruto):
         if not (1 <= dia <= 31 and 1 <= mes <= 12):
             continue
         antes = texto[max(0, match.start() - 30):match.start()]
+        if any(p in texto[max(0, match.start() - 20):match.start()] for p in ("a partir", "comeca", "inicia", "inicio")):
+            continue
         pista = re.search(r"\b(ate|valid\w*|vigen\w*|promoc\w*|oferta\w*|periodo|termin\w*|encerr\w*|acaba\w*)\b", antes)
         intervalo = re.search(r"\d{1,2}(?:\s*/\s*\d{1,2})?\s*(?:a|ate|-|–|e)\s*$", antes)
         if not (match.group(3) or pista or intervalo):
@@ -357,25 +369,66 @@ def ler_textos_ocr(conteudo, lupa=False):
     return textos
 
 
+def _juntar_digito_perdido(votos):
+    """O OCR costuma PERDER o "1" fino (lê 30/1 em vez de 30/11), mas quase nunca inventa dígito.
+    Se uma data em janeiro concorre com a mesma data em outubro/novembro/dezembro lida em 2+
+    leituras, os votos vão para a versão com o dígito a mais."""
+    votos = Counter(votos)
+    for curta in list(votos):
+        dc = date.fromisoformat(curta)
+        if dc.month != 1:
+            continue
+        for longa in list(votos):
+            dl = date.fromisoformat(longa)
+            if longa != curta and votos[longa] >= 2 and dl.day == dc.day and dl.month in (10, 11, 12) \
+                    and abs(dl.year - dc.year) <= 1:
+                votos[longa] += votos.pop(curta)
+                break
+    return votos
+
+
+def _divergencia(votos):
+    """Se a data escolhida já passou, mas 2+ leituras viram uma data ainda válida,
+    o banner vai para "conferir" em vez de dar alarme falso de vencido."""
+    maior = max(votos.values())
+    escolhida = max(valor for valor, quantidade in votos.items() if quantidade == maior)
+    if date.fromisoformat(escolhida) < _hoje():
+        validas = {d: v for d, v in votos.items() if date.fromisoformat(d) >= _hoje() and v >= 2}
+        if validas:
+            alternativa = max(validas, key=lambda d: (validas[d], d))
+            fmt = lambda d: date.fromisoformat(d).strftime("%d/%m/%Y")
+            return escolhida, {"tem_data": True, "data_fim": None, "confianca": "baixa",
+                               "texto_encontrado": f"leituras divergentes: {fmt(escolhida)} ou {fmt(alternativa)}"}
+    return escolhida, None
+
+
 def decidir_data(textos):
     resultados = [extrair_data(texto) for texto in textos]
     intervalos = [resultado for resultado in resultados if resultado.get("intervalo_completo")]
     if intervalos:
-        votos_intervalos = Counter(resultado["data_fim"] for resultado in intervalos)
+        votos_intervalos = _juntar_digito_perdido(Counter(resultado["data_fim"] for resultado in intervalos))
+        escolhida, divergente = _divergencia(votos_intervalos)
+        if divergente:
+            return divergente
         maior = max(votos_intervalos.values())
         escolhida = max(valor for valor, quantidade in votos_intervalos.items() if quantidade == maior)
         resultado = next(item for item in intervalos if item["data_fim"] == escolhida)
         return dict(resultado, votos=f"{votos_intervalos[escolhida]}/{len(textos)} (intervalo completo)")
 
     votos = Counter(resultado["data_fim"] for resultado in resultados if resultado.get("data_fim"))
+    votos = _juntar_digito_perdido(votos)
+    # Data lida em uma única leitura é quase sempre ruído (número de produto lido torto)
     votos = Counter({valor: quantidade for valor, quantidade in votos.items() if quantidade >= 2})
     if votos:
+        escolhida, divergente = _divergencia(votos)
+        if divergente:
+            return divergente
         maior = max(votos.values())
         escolhida = max(valor for valor, quantidade in votos.items() if quantidade == maior)
         resultado = next(item for item in resultados if item.get("data_fim") == escolhida)
         return dict(resultado, votos=f"{votos[escolhida]}/{len(textos)}")
 
-    relativos = [item for item in resultados if item.get("tem_data")]
+    relativos = [item for item in resultados if item.get("tem_data") and not item.get("data_fim")]
     return relativos[0] if relativos else {"tem_data": False, "data_fim": None, "texto_encontrado": None, "confianca": "alta"}
 
 
@@ -436,9 +489,13 @@ def classificar_data(leitura):
         fim = date.fromisoformat(leitura["data_fim"])
         if fim < _hoje():
             return "vencido", f"Venceu em {fim.strftime('%d/%m/%Y')} ({(_hoje() - fim).days} dia(s) atras)"
+        if fim == _hoje():
+            return "vencendo", f"Vence hoje ({fim.strftime('%d/%m/%Y')}), retirar amanhã"
         if fim <= _hoje() + timedelta(days=AVISO_DIAS):
-            return "vencendo", f"Vence em {fim.strftime('%d/%m/%Y')}"
+            return "vencendo", f"Vence amanhã ({fim.strftime('%d/%m/%Y')})"
         return None, ""
+    if texto.startswith("leituras divergentes"):
+        return "revisar", f"Data incerta ({texto}), conferir no banner"
     return "revisar", f"Prazo relativo, conferir manualmente: {texto}"
 
 
@@ -508,27 +565,46 @@ def _chave_historico(site, resultado):
     return json.dumps([site, resultado.get("section", ""), imagem or resultado.get("url", "")], ensure_ascii=False)
 
 
+FALTAS_PARA_REINICIAR = 3   # banner ausente em 3 dias diferentes e depois volta = contagem recomeça
+
+
+def _hoje_real():
+    return datetime.now(ZoneInfo("America/Manaus")).date()
+
+
 def atualizar_historico(todos_resultados):
     try:
         with open(HISTORICO_ARQUIVO, encoding="utf-8") as arquivo:
-            anterior = json.load(arquivo)
-        if not isinstance(anterior, dict):
-            anterior = {}
+            historico = json.load(arquivo)
+        if not isinstance(historico, dict):
+            historico = {}
     except (FileNotFoundError, json.JSONDecodeError, OSError):
-        anterior = {}
+        historico = {}
+    # Formato de uma versão antiga (com "banners" dentro): recomeça
+    if "banners" in historico and not historico.get("banners", {}).get("primeira_vez"):
+        historico = {}
 
-    hoje = _hoje()
-    atual = {}
+    hoje_real = _hoje_real()      # o que fica gravado é sempre a data real
+    hoje = _hoje()                # a conta de dias usa a data simulada, se houver (só para teste)
+    vistas = set()
+    sites_com_banners = {site for site, resultados in todos_resultados if resultados}
+
     for site, resultados in todos_resultados:
         for resultado in resultados:
             chave = _chave_historico(site, resultado)
+            vistas.add(chave)
+            registro = historico.get(chave) or {}
             try:
-                primeira = date.fromisoformat(anterior.get(chave, {}).get("primeira_vez", ""))
-                if primeira > hoje:
-                    primeira = hoje
+                primeira = date.fromisoformat(registro.get("primeira_vez", ""))
+                if primeira > hoje_real:
+                    primeira = hoje_real
             except ValueError:
-                primeira = hoje
+                primeira = hoje_real
+            if registro.get("faltas", 0) >= FALTAS_PARA_REINICIAR:
+                primeira = hoje_real
             dias = max(0, (hoje - primeira).days)
+            historico[chave] = {"primeira_vez": primeira.isoformat(), "ultima_vez": hoje_real.isoformat(), "faltas": 0}
+
             resultado["dias_no_ar"] = dias
             resultado["tempo_status"] = None
             resultado["tempo_desc"] = ""
@@ -537,14 +613,35 @@ def atualizar_historico(todos_resultados):
                 data_ativa = bool(resultado.get("data_fim") and date.fromisoformat(resultado["data_fim"]) >= hoje)
             except ValueError:
                 pass
-            if resultado.get("section") == "Carrossel 2" and dias > LIMITE_DIAS_CARROSSEL_2 and not data_ativa:
+            if (resultado.get("section") == "Carrossel 2" and dias >= LIMITE_DIAS_CARROSSEL_2
+                    and not data_ativa and resultado.get("data_status") != "vencido"):
                 resultado["tempo_status"] = "antigo"
                 resultado["tempo_desc"] = f"No ar há {dias} dias sem data ativa"
-            atual[chave] = {"primeira_vez": primeira.isoformat(), "ultima_vez": hoje.isoformat(), "dias_no_ar": dias}
 
+    # Banners que não apareceram hoje ganham uma "falta" (1 por dia). Não são apagados na hora:
+    # às vezes o carrossel não carrega tudo, e isso não pode zerar a contagem.
+    # Site que não carregou (0 banners) é ignorado.
+    for chave, registro in list(historico.items()):
+        if chave in vistas:
+            continue
+        try:
+            site = json.loads(chave)[0]
+        except Exception:
+            site = None
+        if site not in sites_com_banners:
+            continue
+        if registro.get("ultima_falta") != hoje_real.isoformat():
+            registro["faltas"] = registro.get("faltas", 0) + 1
+            registro["ultima_falta"] = hoje_real.isoformat()
+        if registro["faltas"] > 30:
+            del historico[chave]
+
+    if os.environ.get("DATA_SIMULADA", "").strip():
+        print("Execucao com data simulada: historico NAO foi salvo.")
+        return
     temporario = HISTORICO_ARQUIVO + ".tmp"
     with open(temporario, "w", encoding="utf-8") as arquivo:
-        json.dump(atual, arquivo, ensure_ascii=False, indent=2)
+        json.dump(historico, arquivo, ensure_ascii=False, indent=2)
     os.replace(temporario, HISTORICO_ARQUIVO)
 
 
@@ -634,6 +731,11 @@ def gerar_html_report(todos_resultados, data_hora):
             link_cor = "#15803D" if item["ok"] else "#BE123C"
             link_icone = "✓" if item["ok"] else "✕"
             texto_lido = e(item.get("data_trecho")) or '<span style="color:#94A3B8">—</span>'
+            dias_info = ""
+            if item.get("section") == "Carrossel 2" and item.get("dias_no_ar") is not None and item.get("tempo_status") != "antigo":
+                dias = item["dias_no_ar"]
+                dias_info = (f'<div style="margin-top:4px;color:#94A3B8;font-size:11px;font-weight:500">'
+                             f'No ar há {"menos de 1 dia" if dias == 0 else f"{dias} dia(s)"} · limite {LIMITE_DIAS_CARROSSEL_2}</div>')
 
             linhas.append(f"""
               <tr>
@@ -642,7 +744,7 @@ def gerar_html_report(todos_resultados, data_hora):
                   <span style="display:inline-block;margin-top:7px;padding:3px 9px;border-radius:999px;background:{secao_fundo};color:{secao_cor};font-size:10px;font-weight:700">{e(item['section'])}</span>
                 </td>
                 <td style="padding:14px 13px;border-bottom:1px solid #EEF2F7;vertical-align:top;color:#475569;font-size:12px;line-height:18px">{texto_lido}</td>
-                <td style="padding:14px 13px;border-bottom:1px solid #EEF2F7;vertical-align:top;color:{cor_data};font-size:12px;line-height:18px;font-weight:{'700' if cor_data != '#64748B' else '500'}">{e(descricao_data)}</td>
+                <td style="padding:14px 13px;border-bottom:1px solid #EEF2F7;vertical-align:top;color:{cor_data};font-size:12px;line-height:18px;font-weight:{'700' if cor_data != '#64748B' else '500'}">{e(descricao_data)}{dias_info}</td>
                 <td style="padding:14px 13px;border-bottom:1px solid #EEF2F7;vertical-align:top;font-size:12px;line-height:17px">
                   <div style="color:{link_cor};font-weight:700">{link_icone} {e(item['status'])}</div>
                   <a href="{e(item['url'])}" style="display:block;margin-top:3px;color:#087EF5;text-decoration:none;word-break:break-all">{e(item['url'])}</a>
@@ -744,7 +846,10 @@ async def main():
             todos_resultados.append((site["nome"], resultados))
         await browser.close()
 
-    atualizar_historico(todos_resultados)
+    try:
+        atualizar_historico(todos_resultados)
+    except Exception as erro:
+        print(f"Historico falhou (o report segue sem a regra dos {LIMITE_DIAS_CARROSSEL_2} dias): {erro}")
     html_report = gerar_html_report(todos_resultados, data_hora)
     with open("report_banners.html", "w", encoding="utf-8") as arquivo:
         arquivo.write(html_report)
